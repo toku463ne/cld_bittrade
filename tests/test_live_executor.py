@@ -10,6 +10,7 @@ import pytest
 from loguru import logger
 
 from src.core.types import Side, Signal
+from src.execution.gmo_client import CancelError
 from src.execution.live_executor import reconcile
 from src.execution.order_log import record
 from src.simulator.multi_simulator import DesiredPosition, LiveBookState
@@ -57,8 +58,9 @@ class _FakeClient:
     def cancel_order(self, order_id: int) -> None:
         self.calls.append(f"cancel_order {order_id}")
 
-    def cancel_orders(self, order_ids: list[int]) -> None:
+    def cancel_orders(self, order_ids: list[int]) -> list[int]:
         self.calls.append(f"cancel_orders {sorted(int(o) for o in order_ids)}")
+        return [int(o) for o in order_ids]
 
 
 class _MarginClient(_FakeClient):
@@ -1198,10 +1200,11 @@ class _StatefulExchange:
         self.calls.append(f"cancel_order {order_id}")
         self.orders = [o for o in self.orders if int(o["orderId"]) != int(order_id)]
 
-    def cancel_orders(self, order_ids: list[int]) -> None:
+    def cancel_orders(self, order_ids: list[int]) -> list[int]:
         self.calls.append(f"cancel_orders {sorted(int(o) for o in order_ids)}")
         drop = {int(o) for o in order_ids}
         self.orders = [o for o in self.orders if int(o["orderId"]) not in drop]
+        return sorted(drop)
 
     def cancel_bulk(self, symbol: str) -> None:
         self.calls.append("cancel_bulk")
@@ -1441,3 +1444,107 @@ def test_ratchet_records_the_replacement_order_id(tmp_path: Path) -> None:
     reconcile("XRP_JPY", _state(desired, max_slots=1, last_price=190.0), c, execute=True)
     assert c.calls == ["cancel_order 11", "close 1 SELL STOP @ 150"]
     assert settle_order_owners("XRP_JPY") == {777: 1}
+
+
+# ===================== exits must never leave a position unprotected ================
+#
+# GMO rejects a close while the position's STOP still reserves it (ERR-200), so the
+# cancel goes first. 2026-11-14..27: cancelOrders answered status 0 with the id in
+# "failed" (ERR-5014); the bot read that as cancelled and fired a doomed close hourly.
+
+
+class _CancelRejecting(_FakeClient):
+    """cancel_orders rejects ``reject`` ids (reporting the rest as cancelled)."""
+
+    def __init__(self, *a: Any, reject: set[int], **kw: Any) -> None:
+        super().__init__(*a, **kw)
+        self._reject = reject
+
+    def cancel_orders(self, order_ids: list[int]) -> list[int]:
+        self.calls.append(f"cancel_orders {sorted(int(o) for o in order_ids)}")
+        ok = [int(o) for o in order_ids if int(o) not in self._reject]
+        bad = {int(o): "ERR-5014 unsigned" for o in order_ids if int(o) in self._reject}
+        if bad:
+            raise CancelError(ok, bad)
+        return ok
+
+
+class _CloseRejecting(_FakeClient):
+    """MARKET closes are rejected; STOP placements succeed."""
+
+    def close_position(self, symbol: str, pid: int, side: str, size: float, **kw: Any) -> str:
+        if kw.get("execution_type") == "MARKET":
+            self.calls.append(f"close {pid} {side} MARKET (rejected)")
+            raise RuntimeError("ERR-5014 rejected")
+        return super().close_position(symbol, pid, side, size, **kw)
+
+
+def test_strategy_exit_skips_close_when_cancel_not_confirmed() -> None:
+    live = [_live(1, "BUY")]
+    orders = [_close_order(11, "STOP", "100.0", "SELL")]
+    c = _CancelRejecting(positions=live, orders=orders, reject={11})
+    acts = reconcile("XRP_JPY", _state([], max_slots=1, last_price=190.0), c, execute=True)
+    assert c.calls == ["cancel_orders [11]"]  # no doomed close, no duplicate stop
+    assert any(a.startswith("FAILED: cancel exits") for a in acts)
+
+
+def test_strategy_exit_restores_stop_when_close_rejected() -> None:
+    live = [_live(1, "BUY")]
+    orders = [_close_order(11, "STOP", "100.0", "SELL")]
+    c = _CloseRejecting(positions=live, orders=orders)
+    reconcile("XRP_JPY", _state([], max_slots=1, last_price=190.0), c, execute=True)
+    assert c.calls == ["cancel_orders [11]", "close 1 SELL MARKET (rejected)",
+                       "close 1 SELL STOP @ 100"]
+
+
+def test_restored_stop_is_attributed_to_its_position(tmp_path: Path, monkeypatch: Any) -> None:
+    from src.execution.order_log import settle_order_owners
+    monkeypatch.setenv("ORDER_LOG", str(tmp_path / "orders.jsonl"))
+
+    class _C(_CloseRejecting):
+        def close_position(self, symbol: str, pid: int, side: str, size: float,
+                           **kw: Any) -> str:
+            super().close_position(symbol, pid, side, size, **kw)
+            return "777"
+
+    c = _C(positions=[_live(1, "BUY")], orders=[_close_order(11, "STOP", "100.0", "SELL")])
+    reconcile("XRP_JPY", _state([], max_slots=1, last_price=190.0), c, execute=True)
+    assert settle_order_owners("XRP_JPY").get(777) == 1
+
+
+def test_trail_through_market_restores_stop_when_close_rejected() -> None:
+    desired = [_pos(Side.LONG, stop=195.0, entry=180.0)]  # stop ABOVE market -> exit now
+    c = _CloseRejecting(positions=[_live(1, "BUY")],
+                        orders=[_close_order(11, "STOP", "90.0", "SELL")])
+    reconcile("XRP_JPY", _state(desired, max_slots=1, last_price=190.0), c, execute=True)
+    assert c.calls == ["cancel_orders [11]", "close 1 SELL MARKET (rejected)",
+                       "close 1 SELL STOP @ 90"]
+
+
+def test_partial_cancel_restores_the_stop_it_removed() -> None:
+    # STOP 11 got cancelled, LIMIT 12 did not: no close (still reserved), and the stop
+    # comes back so the position is not left with only a take-profit.
+    live = [_live(1, "BUY")]
+    orders = [_close_order(11, "STOP", "100.0", "SELL"),
+              _close_order(12, "LIMIT", "250.0", "SELL")]
+    c = _CancelRejecting(positions=live, orders=orders, reject={12})
+    reconcile("XRP_JPY", _state([], max_slots=1, last_price=190.0), c, execute=True)
+    assert c.calls == ["cancel_orders [11, 12]", "close 1 SELL STOP @ 100"]
+
+
+def test_ratchet_restores_old_stop_when_replacement_rejected() -> None:
+    class _StopRejecting(_FakeClient):
+        def close_position(self, symbol: str, pid: int, side: str, size: float,
+                           **kw: Any) -> str:
+            px = kw.get("price")
+            if px == 170.0:
+                self.calls.append(f"close {pid} {side} STOP @ {px:g} (rejected)")
+                raise RuntimeError("ERR-5014 rejected")
+            return super().close_position(symbol, pid, side, size, **kw)
+
+    c = _StopRejecting(positions=[_live(1, "BUY", reserved="10")],
+                       orders=[_close_order(11, "STOP", "150.0", "SELL")])
+    reconcile("XRP_JPY", _state([_pos(Side.LONG, stop=170.0)], max_slots=1,
+                                last_price=190.0), c, execute=True)
+    assert c.calls == ["cancel_order 11", "close 1 SELL STOP @ 170 (rejected)",
+                       "close 1 SELL STOP @ 150"]

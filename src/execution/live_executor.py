@@ -53,7 +53,7 @@ from typing import Any
 from loguru import logger
 
 from src.core.types import Side
-from src.execution.gmo_client import LEVERAGE_MIN_SIZE, GmoClient
+from src.execution.gmo_client import LEVERAGE_MIN_SIZE, CancelError, GmoClient
 from src.execution.order_log import record, settle_order_owners
 from src.execution.risk import entry_budget
 from src.simulator.multi_simulator import DesiredPosition, LiveBookState
@@ -419,6 +419,94 @@ def _order_id(o: dict[str, Any]) -> int | None:
         return None
 
 
+def _restorable_price(o: dict[str, Any] | None) -> float | None:
+    """Parse a resting order's price, or None when absent/unparseable/non-positive."""
+    if o is None:
+        return None
+    try:
+        px = float(o["price"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return px if px == px and px > 0 else None
+
+
+def _restore_stop(symbol: str, pid: int, close_s: str, psize: float, price: float | None,
+                  why: str, client: GmoClient, do: Callable[..., bool]) -> None:
+    """Re-place a protective STOP this cycle removed, after the step it made room for failed.
+
+    The description starts ``place protective STOP`` and names ``(pos N)`` so the order
+    log attributes the new order to its position next cycle (``settle_order_owners``).
+    """
+    if price is None:
+        logger.critical("{} pos {}: {} and its STOP was cancelled with no readable price "
+                        "— POSITION IS UNPROTECTED, CHECK THE EXCHANGE", symbol, pid, why)
+        return
+    ok = do(f"place protective STOP close {symbol} {close_s} @ {price:.6g} (pos {pid}) "
+            f"[restore: {why}]",
+            lambda: client.close_position(symbol, pid, close_s, psize,
+                                          execution_type="STOP", price=price),
+            critical=True)
+    if not ok:
+        logger.critical("{} pos {}: STOP restore failed after {} — POSITION IS "
+                        "UNPROTECTED, CHECK THE EXCHANGE", symbol, pid, why)
+
+
+def _cancel_then_close(symbol: str, pid: int, close_s: str, psize: float,
+                       exits: dict[str, dict[str, Any]], reason: str, close_desc: str,
+                       client: GmoClient, do: Callable[..., bool]) -> None:
+    """Market-close one position without ever leaving it unprotected.
+
+    GMO lets one settle order reserve the whole 建玉, so the close is rejected (ERR-200)
+    while the position's STOP still rests — the cancel has to go first. The two failure
+    modes are therefore handled explicitly:
+
+    - **cancel not confirmed** → do NOT send the close (it cannot settle a reserved
+      position); whatever is still resting keeps protecting it, and a STOP that *was*
+      cancelled in a partial failure is re-placed.
+    - **close rejected after a confirmed cancel** → re-place the STOP at its old price.
+
+    Args:
+        symbol: GMO leverage symbol.
+        pid: Position id.
+        close_s: Closing side (``BUY`` for a short, ``SELL`` for a long).
+        psize: Position size.
+        exits: The position's attributed CLOSE orders, keyed ``"STOP"`` / ``"LIMIT"``.
+        reason: Why the position is exiting (tags the cancel line in the order log).
+        close_desc: Action description of the market close (for the order log).
+        client: GMO client.
+        do: The action runner from :func:`reconcile`.
+    """
+    stop_o = exits.get("STOP")
+    stop_id = _order_id(stop_o) if stop_o is not None else None
+    stop_px = _restorable_price(stop_o)
+    ids = [i for i in (_order_id(o) for o in exits.values()) if i is not None]
+    if ids:
+        cancelled: list[int] = []
+
+        def _cancel(ids: list[int] = ids) -> list[int]:
+            try:
+                cancelled.extend(client.cancel_orders(ids))
+            except CancelError as e:
+                cancelled.extend(e.cancelled)
+                raise
+            return cancelled
+
+        if not do(f"cancel exits {ids} for pos {pid} ({reason})", _cancel):
+            logger.critical("{} pos {}: exit order(s) not confirmed cancelled — NOT sending "
+                            "the close (the venue would reject it); position stays on its "
+                            "resting exit", symbol, pid)
+            if stop_id is not None and stop_id in cancelled:
+                _restore_stop(symbol, pid, close_s, psize, stop_px,
+                              "partial cancel", client, do)
+            return
+    closed = do(close_desc,
+                lambda: client.close_position(symbol, pid, close_s, psize,
+                                              execution_type="MARKET"),
+                critical=True)
+    if not closed and stop_id is not None and stop_id in ids:
+        _restore_stop(symbol, pid, close_s, psize, stop_px, "close rejected", client, do)
+
+
 def _position_id(p: dict[str, Any]) -> int | None:
     """Parse a position id, or None when absent/unparseable."""
     try:
@@ -466,14 +554,10 @@ def _maintain_exits(
     )
     if breached:
         assert want is not None and last_price is not None  # narrowed by `breached`
-        ids = [i for i in (_order_id(o) for o in exits.values()) if i is not None]
-        if ids:
-            do(f"cancel exits {ids} for pos {pid} (trail through market)",
-               lambda ids=ids: client.cancel_orders(ids))
-        do(f"CLOSE pos {pid} {live_side.name} (trail stop {want:.6g} through market "
-           f"{last_price:.6g})",
-           lambda pid=pid, close_s=close_s, psize=psize: client.close_position(
-               symbol, pid, close_s, psize, execution_type="MARKET"), critical=True)
+        _cancel_then_close(
+            symbol, pid, close_s, psize, exits, "trail through market",
+            f"CLOSE pos {pid} {live_side.name} (trail stop {want:.6g} through market "
+            f"{last_price:.6g})", client, do)
         return
 
     # GMO reserves position quantity per settle order (``orderdSize``). If quantity is
@@ -511,16 +595,24 @@ def _maintain_exits(
                                "ratchet {:g} -> {:.6g}; CHECK THE EXCHANGE",
                                symbol, pid, cur, want)
             elif moved and sid is not None:
+                cancel_done: list[bool] = []
+
                 def _replace(want: float = want, sid: int = sid, pid: int = pid,
                              close_s: str = close_s, psize: float = psize) -> str:
                     client.cancel_order(sid)  # cancel FIRST — never leave two stops resting
+                    cancel_done.append(True)
                     # Return the new orderId so the order log records who owns it —
                     # settle_order_owners() attributes this stop by it next cycle.
                     return client.close_position(symbol, pid, close_s, psize,
                                                  execution_type="STOP", price=want)
 
-                do(f"ratchet STOP -> {want:.6g} (pos {pid}: cancel {sid} + replace)",
-                   _replace, critical=True)
+                ok = do(f"ratchet STOP -> {want:.6g} (pos {pid}: cancel {sid} + replace)",
+                        _replace, critical=True)
+                if not ok and cancel_done:
+                    # The old stop is gone but the new one was rejected: put the old
+                    # one back rather than leave the position naked until next cycle.
+                    _restore_stop(symbol, pid, close_s, psize, cur if cur == cur else None,
+                                  "ratchet replace rejected", client, do)
 
     # 2. Take-profit LIMIT at the target — but only if the STOP has not claimed the slot.
     #
@@ -734,15 +826,9 @@ def reconcile(symbol: str, state: LiveBookState, client: GmoClient, *, execute: 
     for lp in pairing.live_only:
         pid, psize = int(lp["positionId"]), float(lp["size"])
         live_side = Side.LONG if str(lp["side"]).upper() == "BUY" else Side.SHORT
-        ids = [i for i in (_order_id(o) for o in exits_by_pid.get(pid, {}).values())
-               if i is not None]
-        if ids:
-            do(f"cancel exits {ids} for pos {pid} (exiting)",
-               lambda ids=ids: client.cancel_orders(ids))
-        do(f"CLOSE pos {pid} {live_side.name} (strategy exit)",
-           lambda pid=pid, lp=lp, psize=psize: client.close_position(
-               symbol, pid, _close_side(str(lp["side"])), psize, execution_type="MARKET"),
-           critical=True)
+        _cancel_then_close(symbol, pid, _close_side(str(lp["side"])), psize,
+                           exits_by_pid.get(pid, {}), "exiting",
+                           f"CLOSE pos {pid} {live_side.name} (strategy exit)", client, do)
 
     # --- 3. orphaned CLOSE orders (the OCO partner of an exit that already filled) ---
     orphan_ids = [i for i in (_order_id(o) for o in orphan_closes) if i is not None]

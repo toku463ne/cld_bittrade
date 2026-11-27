@@ -13,6 +13,7 @@ from src.config import Settings
 from src.execution.gmo_client import (
     LEVERAGE_MIN_SIZE,
     PRIVATE_BASE,
+    CancelError,
     GmoApiError,
     GmoClient,
     _fmt,
@@ -237,3 +238,45 @@ def test_send_order_uses_the_min_lot_by_default() -> None:
     c, sess = _trading({"status": 0, "data": "ORD1"})
     c.send_order("BTC_JPY", "BUY")
     assert json.loads(sess.body or "{}")["size"] == "0.001"  # exchange minimum, not 0.01
+
+
+# ---- cancelOrders per-id results ---------------------------------------------------
+
+
+def test_cancel_orders_returns_confirmed_ids() -> None:
+    c, sess = _trading({"status": 0, "data": {"success": [11, 22], "failed": []}})
+    assert c.cancel_orders([11, 22]) == [11, 22]
+    assert sess.url == PRIVATE_BASE + "/v1/cancelOrders"
+
+
+def test_cancel_orders_raises_on_failed_entries_inside_a_success_envelope() -> None:
+    # 2026-11-14..27: status 0 with every id in "failed" (ERR-5014) read as a cancel.
+    c, _ = _trading({"status": 0, "data": {"success": [], "failed": [
+        {"message_code": "ERR-5014", "message_string": "One or more agreements are unsigned.",
+         "orderId": 9151866331}]}})
+    with pytest.raises(CancelError) as ei:
+        c.cancel_orders([9151866331])
+    assert ei.value.cancelled == []
+    assert "ERR-5014" in ei.value.failed[9151866331]
+
+
+def test_cancel_orders_partial_failure_reports_what_was_cancelled() -> None:
+    c, _ = _trading({"status": 0, "data": {"success": [11], "failed": [
+        {"message_code": "ERR-5122", "message_string": "bad status", "orderId": 22}]}})
+    with pytest.raises(CancelError) as ei:
+        c.cancel_orders([11, 22])
+    assert ei.value.cancelled == [11] and set(ei.value.failed) == {22}
+
+
+def test_cancel_orders_unrecognised_payload_is_not_a_confirmed_cancel() -> None:
+    c, _ = _trading({"status": 0, "data": None})
+    with pytest.raises(CancelError) as ei:
+        c.cancel_orders([11])
+    assert ei.value.cancelled == [] and 11 in ei.value.failed
+
+
+def test_cancel_orders_per_id_fallback_failures_raise() -> None:
+    c, _ = _trading({"status": 1, "messages": [{"message_code": "ERR-5014"}]})
+    with pytest.raises(CancelError) as ei:
+        c.cancel_orders([11, 22])
+    assert set(ei.value.failed) == {11, 22}
