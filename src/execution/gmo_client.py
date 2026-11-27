@@ -87,6 +87,57 @@ class GmoApiError(RuntimeError):
     """Raised when GMO returns a non-zero ``status``."""
 
 
+class CancelError(GmoApiError):
+    """Raised when one or more orders of a cancel request were NOT cancelled.
+
+    ``/v1/cancelOrders`` answers ``status == 0`` even when every id was rejected — the
+    per-id outcome is in ``data.success`` / ``data.failed``. Treating that envelope as
+    success logged 13 days of hourly "cancel exits" as done (2026-11-14..27, ERR-5014)
+    while the stop never moved.
+
+    Attributes:
+        cancelled: Ids GMO confirmed cancelled (may be non-empty on a partial failure).
+        failed: ``{orderId: reason}`` for every id that is still resting / unknown.
+    """
+
+    def __init__(self, cancelled: list[int], failed: dict[int, str]) -> None:
+        self.cancelled = cancelled
+        self.failed = failed
+        detail = ", ".join(f"{oid}: {why}" for oid, why in failed.items())
+        super().__init__(f"cancel failed for {len(failed)} order(s) [{detail}]"
+                         + (f"; cancelled {cancelled}" if cancelled else ""))
+
+
+def _parse_cancel_result(ids: list[int], data: Any) -> tuple[list[int], dict[int, str]]:
+    """Split a ``/v1/cancelOrders`` ``data`` payload into (cancelled, failed).
+
+    Documented shape: ``{"success": [id, ...], "failed": [{"orderId", "message_code",
+    "message_string"}, ...]}``. Any requested id that is not in ``success`` counts as
+    failed — an unrecognised payload must never read as a confirmed cancel.
+    """
+    failed: dict[int, str] = {}
+    success: set[int] = set()
+    if isinstance(data, dict):
+        for oid in data.get("success") or []:
+            try:
+                success.add(int(oid))
+            except (TypeError, ValueError):
+                continue
+        for f in data.get("failed") or []:
+            if not isinstance(f, dict):
+                continue
+            try:
+                oid = int(f["orderId"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            failed[oid] = f"{f.get('message_code', '?')} {f.get('message_string', '')}".strip()
+    cancelled = [i for i in ids if i in success and i not in failed]
+    for i in ids:
+        if i not in success and i not in failed:
+            failed[i] = "not confirmed in cancelOrders response"
+    return cancelled, failed
+
+
 def _unwrap(payload: dict[str, Any]) -> Any:
     """Return ``data`` on success (``status == 0``); raise on a GMO error envelope."""
     if payload.get("status") != 0:
@@ -347,7 +398,7 @@ class GmoClient:
             raise PermissionError("Order cancel disabled (allow_orders=False).")
         self._post("/v1/cancelOrder", {"orderId": int(order_id)})
 
-    def cancel_orders(self, order_ids: list[int]) -> None:
+    def cancel_orders(self, order_ids: list[int]) -> list[int]:
         """Cancel SEVERAL orders by id (``POST /v1/cancelOrders``) — surgical, batched.
 
         The multi-slot executor's workhorse: with N positions a symbol-wide
@@ -358,26 +409,39 @@ class GmoClient:
         Args:
             order_ids: Orders to cancel. Empty is a no-op.
 
+        Returns:
+            The ids GMO confirmed cancelled (all of ``order_ids`` — otherwise it raises).
+
         Raises:
             PermissionError: If ``allow_orders`` is False.
+            CancelError: If ANY id was not confirmed cancelled. ``e.cancelled`` lists
+                the ones that were, so a caller can restore protection it removed.
         """
         if not self.allow_orders:
             raise PermissionError("Order cancel disabled (allow_orders=False).")
         ids = [int(o) for o in order_ids]
         if not ids:
-            return
+            return []
         try:
-            self._post("/v1/cancelOrders", {"orderIds": ids})
+            data = self._post("/v1/cancelOrders", {"orderIds": ids})
         except (GmoApiError, requests.HTTPError) as e:
-            # Partial-failure semantics of /v1/cancelOrders are not documented per-id;
-            # fall back to one-by-one so a single bad id (already filled/cancelled)
-            # cannot block the rest. Cleanup must always converge.
+            # The whole batch was rejected; fall back to one-by-one so a single bad id
+            # (already filled/cancelled) cannot block the rest. Cleanup must converge.
             logger.warning("cancelOrders batch failed ({}) — falling back per id", e)
+            cancelled: list[int] = []
+            failed: dict[int, str] = {}
             for oid in ids:
                 try:
                     self._post("/v1/cancelOrder", {"orderId": oid})
+                    cancelled.append(oid)
                 except (GmoApiError, requests.HTTPError) as e2:
                     logger.warning("cancel_order {} failed: {}", oid, e2)
+                    failed[oid] = str(e2)
+        else:
+            cancelled, failed = _parse_cancel_result(ids, data)
+        if failed:
+            raise CancelError(cancelled, failed)
+        return cancelled
 
     def cancel_bulk(self, symbol: str) -> None:
         """Cancel ALL active orders for ``symbol`` (``POST /v1/cancelBulkOrder``).
