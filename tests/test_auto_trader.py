@@ -306,6 +306,20 @@ def test_an_anomaly_halt_withholds_the_ping(monkeypatch: Any) -> None:
     assert pings == []
 
 
+def test_a_rejected_action_withholds_the_ping(monkeypatch: Any) -> None:
+    """2026-11-14..27: ERR-5014 failed the same close 314 hourly runs, pings flowing."""
+    reconciled, rows, pings = _run_main(monkeypatch, _fresh(), books=_TWO_BOOKS,
+                                        reconcile_sync={"n_failed": 1})
+    assert len(reconciled) == 2, "a failed action must not stop the books being managed"
+    assert rows[0]["n_failed"] == 1
+    assert pings == []
+
+
+def test_zero_failed_actions_still_pings(monkeypatch: Any) -> None:
+    _, _, pings = _run_main(monkeypatch, _fresh(), reconcile_sync={"n_failed": 0})
+    assert len(pings) == 1
+
+
 def test_no_usable_books_withholds_the_ping(monkeypatch: Any) -> None:
     _, _, pings = _run_main(monkeypatch, _fresh(), books=[])
     assert pings == []

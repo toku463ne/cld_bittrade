@@ -224,6 +224,7 @@ def _heartbeat_fields(strategy_name: str, symbol: str, slots: int | None,
         "n_matched": None,     # desired positions paired to a real 建玉
         "n_unadopted": None,   # desired positions with NO 建玉 — phantoms; they hold a slot
         "n_live_only": None,   # 建玉 the strategy no longer wants — being closed
+        "n_failed": None,      # actions the exchange rejected this run (FAILED: in orders.jsonl)
         "anomaly": None,
         "halted": False,
         "phantoms_ignored": False,  # LIVE_IGNORE_PHANTOM_SLOTS released a reserved slot
@@ -347,8 +348,9 @@ def main() -> None:
         logger.critical("AUTO_BOOKS parsing failed ({}) — NO books this run", e)
         books = []
 
-    # Dead-man's switch: ping only when EVERY book ran cleanly on fresh bars. Silence
-    # is the alert, so a failed or stale book just withholds the ping. An explicit
+    # Dead-man's switch: ping only when EVERY book ran cleanly on fresh bars with no
+    # rejected action. Silence is the alert, so a failed or stale book, or one whose
+    # orders were rejected, just withholds the ping. An explicit
     # failure signal would page every Saturday for GMO's scheduled maintenance.
     problems: list[str] = [] if books else ["no usable books"]
     summary: list[str] = []
@@ -391,6 +393,13 @@ def main() -> None:
                     # Anomaly halt or kill switch: the book is not being managed. That
                     # needs a human, so the ping is withheld.
                     problems.append(f"{name}: halted ({sync.get('anomaly')})")
+                if sync.get("n_failed"):
+                    # Rejected actions are contained inside reconcile so the rest of
+                    # the book is still managed, but a book whose orders keep failing
+                    # is not healthy. One transient reject costs one ping, which the
+                    # monitor's grace absorbs; a persistent one (ERR-5014, 2026-11)
+                    # silences the pings and alerts.
+                    problems.append(f"{name}: {sync['n_failed']} action(s) FAILED")
             else:
                 if want_exec:
                     logger.warning("{} [{}]: {}-slot book > EXEC_MAX_SLOTS={} — MONITOR-ONLY here",

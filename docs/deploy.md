@@ -232,10 +232,13 @@ sudo systemctl stop btc-autotrader.timer
   skipped, stops already resting on GMO still protect its open positions, but trails
   stop ratcheting. Nothing to do once the feed recovers: the next run proceeds normally.
 - **Dead-man's-switch alert (`HEALTHCHECK_URL`).** A run in which every book succeeded
-  on fresh bars, with none halted, POSTs a ping to this URL. When pings stop, the monitor
+  on fresh bars, with none halted and no action rejected by the exchange (`n_failed` in
+  the heartbeat, `FAILED:` in `orders.jsonl`), POSTs a ping to this URL. When pings stop, the monitor
   alerts you. That covers the box down, the network or DNS down (the 2026-09 outage,
   where an alert sent from the box could never have gone out), the timer dead, a book
-  failing, stale, or anomaly-halted, and the kill switch on. Setup on healthchecks.io
+  failing, stale, or anomaly-halted, the kill switch on, and orders that keep being
+  rejected (the 2026-11-14 to 11-27 `ERR-5014` unsigned-agreement close failed 314 hourly
+  runs while pings kept flowing; one transient reject costs a single ping, inside the grace). Setup on healthchecks.io
   (free):
   1. Create a check with **Period 1 hour** and **Grace 3 hours**. The grace must exceed
      GMO's ~2h Saturday maintenance (00:00-02:00 UTC), or it pages you every week.
