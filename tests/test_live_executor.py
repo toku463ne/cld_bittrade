@@ -646,12 +646,22 @@ def test_failed_action_is_recorded_not_swallowed(tmp_path: Path, monkeypatch: An
                            **kw: Any) -> str:
             raise RuntimeError("ERR-5201 rejected")
 
+    sync: dict[str, Any] = {}
     c = _Rejecting(positions=[_live(1, "BUY")], orders=[])
     acts = reconcile("XRP_JPY", _state([_pos(Side.LONG, stop=100.0)], max_slots=1,
-                                       last_price=190.0), c, execute=True)
+                                       last_price=190.0), c, execute=True, sync=sync)
     assert any(a.startswith("FAILED:") for a in acts)
     rows = [json.loads(x) for x in log.read_text().splitlines()]
     assert any("FAILED" in r["action"] and "ERR-5201" in str(r["result"]) for r in rows)
+    # ...and counted for the caller, so auto_trader withholds the healthcheck ping.
+    assert sync["n_failed"] == sum(a.startswith("FAILED:") for a in acts) >= 1
+
+
+def test_a_clean_reconcile_reports_zero_failed_actions() -> None:
+    sync: dict[str, Any] = {}
+    reconcile("XRP_JPY", _state([], max_slots=1), _FakeClient(positions=[], orders=[]),
+              execute=True, sync=sync)
+    assert sync["n_failed"] == 0
 
 
 # ===================== adversarial: hostile / malformed exchange rows ===============

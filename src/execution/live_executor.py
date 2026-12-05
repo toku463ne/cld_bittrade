@@ -709,7 +709,7 @@ def reconcile(symbol: str, state: LiveBookState, client: GmoClient, *, execute: 
             Exits are never gated: stopping new risk must not strand existing risk.
         sync: Optional dict filled **in place** with the live-side counts as they are
             learned (``n_live_open``, ``n_live_orders``, ``n_matched``, ``n_unadopted``,
-            ``n_live_only``, ``anomaly``, ``halted``). Written incrementally rather
+            ``n_live_only``, ``n_failed``, ``anomaly``, ``halted``). Written incrementally rather
             than returned so that whatever was learned before an exception still
             reaches the caller's heartbeat — the moment you most want to see it.
 
@@ -720,6 +720,7 @@ def reconcile(symbol: str, state: LiveBookState, client: GmoClient, *, execute: 
     min_lot = LEVERAGE_MIN_SIZE.get(symbol, 0.0)
     slots = effective_slots(state)
     actions: list[str] = []
+    n_failed = 0
 
     def note(**kw: Any) -> None:
         """Record live-side diagnostics for the caller's heartbeat (no-op if unwanted)."""
@@ -734,6 +735,7 @@ def reconcile(symbol: str, state: LiveBookState, client: GmoClient, *, execute: 
         positions a silent failure would also abort every remaining position's
         maintenance, so failures are contained here and reported instead.
         """
+        nonlocal n_failed
         tag = "EXEC" if execute else "DRY-RUN"
         logger.info("  [{}] {}", tag, desc)
         if not execute:
@@ -747,6 +749,11 @@ def reconcile(symbol: str, state: LiveBookState, client: GmoClient, *, execute: 
             log("ACTION FAILED {}: {} -> {}", symbol, desc, e)
             actions.append(f"FAILED: {desc} ({e})")
             record(symbol, f"FAILED: {desc}", execute=True, result=f"ERROR: {e}")
+            # Surfaced to the caller so the dead-man's-switch ping is withheld: a
+            # contained failure is otherwise invisible outside orders.jsonl (the
+            # 2026-11-14..27 ERR-5014 close failed 314 hourly runs with pings flowing).
+            n_failed += 1
+            note(n_failed=n_failed)
             return False
         actions.append(desc)
         record(symbol, desc, execute=True, result=result)
@@ -754,7 +761,7 @@ def reconcile(symbol: str, state: LiveBookState, client: GmoClient, *, execute: 
 
     positions = client.get_open_positions(symbol)
     orders = client.get_active_orders(symbol)
-    note(n_live_open=len(positions), n_live_orders=len(orders))
+    note(n_live_open=len(positions), n_live_orders=len(orders), n_failed=0)
 
     # --- kill switch: flatten everything, then stop ---
     if kill_switch_active():
