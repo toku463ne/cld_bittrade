@@ -213,6 +213,8 @@ def _run_main(
     books: list[tuple[str, str, int | None]] | None = None,
     fail_book: str | None = None,
     reconcile_sync: dict[str, Any] | None = None,
+    prev_row: dict[str, Any] | None = None,
+    argv: list[str] | None = None,
 ) -> tuple[list[Any], list[dict[str, Any]], list[str]]:
     """Run ``main()`` for live-execute books with the replay stubbed to end at ``last_bar``.
 
@@ -249,8 +251,9 @@ def _run_main(
     monkeypatch.setattr(at, "gmo_account_client_from_settings", lambda: object())
     monkeypatch.setattr(at, "reconcile", fake_reconcile)
     monkeypatch.setattr(at, "snapshot", rows.append)
+    monkeypatch.setattr(at, "last_snapshot", lambda *_a: prev_row)
     monkeypatch.setattr(at, "healthcheck_ping", pings.append)
-    monkeypatch.setattr(sys, "argv", ["auto_trader", "--execute"])
+    monkeypatch.setattr(sys, "argv", argv or ["auto_trader", "--execute"])
     monkeypatch.delenv("MAX_BAR_AGE_MIN", raising=False)
     at.main()
     return reconciled, rows, pings
@@ -317,6 +320,38 @@ def test_a_rejected_action_withholds_the_ping(monkeypatch: Any) -> None:
 
 def test_zero_failed_actions_still_pings(monkeypatch: Any) -> None:
     _, _, pings = _run_main(monkeypatch, _fresh(), reconcile_sync={"n_failed": 0})
+    assert len(pings) == 1
+
+
+def test_the_same_unwanted_position_two_runs_running_withholds_the_ping(monkeypatch: Any) -> None:
+    """A close that is accepted but never takes effect raises no FAILED action."""
+    reconciled, rows, pings = _run_main(
+        monkeypatch, _fresh(), prev_row={"live_only_ids": [296563926]},
+        reconcile_sync={"n_live_only": 1, "live_only_ids": [296563926], "n_failed": 0})
+    assert len(reconciled) == 1
+    assert rows[0]["live_only_ids"] == [296563926], "the id must reach the next run"
+    assert pings == []
+
+
+def test_back_to_back_exits_of_different_positions_still_ping(monkeypatch: Any) -> None:
+    _, _, pings = _run_main(
+        monkeypatch, _fresh(), prev_row={"live_only_ids": [1]},
+        reconcile_sync={"n_live_only": 1, "live_only_ids": [2]})
+    assert len(pings) == 1
+
+
+def test_a_first_sighting_of_an_unwanted_position_still_pings(monkeypatch: Any) -> None:
+    for prev in (None, {}, {"live_only_ids": None}, {"live_only_ids": []}):
+        _, _, pings = _run_main(monkeypatch, _fresh(), prev_row=prev,
+                                reconcile_sync={"n_live_only": 1, "live_only_ids": [7]})
+        assert len(pings) == 1, prev
+
+
+def test_a_dry_run_does_not_call_a_persisting_position_stuck(monkeypatch: Any) -> None:
+    """Without --execute nothing is closed, so the 建玉 legitimately persists."""
+    _, _, pings = _run_main(
+        monkeypatch, _fresh(), argv=["auto_trader"], prev_row={"live_only_ids": [7]},
+        reconcile_sync={"n_live_only": 1, "live_only_ids": [7]})
     assert len(pings) == 1
 
 

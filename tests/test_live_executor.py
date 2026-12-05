@@ -1558,3 +1558,12 @@ def test_ratchet_restores_old_stop_when_replacement_rejected() -> None:
                                 last_price=190.0), c, execute=True)
     assert c.calls == ["cancel_order 11", "close 1 SELL STOP @ 170 (rejected)",
                        "close 1 SELL STOP @ 150"]
+
+
+def test_unwanted_positions_are_reported_by_id_for_the_stuck_close_check() -> None:
+    # auto_trader compares these ids with the previous run's: the same id twice
+    # running means a close that never took effect.
+    sync: dict[str, Any] = {}
+    c = _FakeClient(positions=[_live(42, "BUY"), _live(7, "BUY")], orders=[])
+    reconcile("XRP_JPY", _state([], max_slots=2), c, execute=False, sync=sync)
+    assert sync["n_live_only"] == 2 and sync["live_only_ids"] == [7, 42]

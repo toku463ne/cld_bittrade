@@ -93,6 +93,39 @@ def settle_order_owners(symbol: str) -> dict[int, int]:
     return owners
 
 
+def last_snapshot(strategy: str, symbol: str, *, tail_bytes: int = 65536) -> dict[str, Any] | None:
+    """The most recent heartbeat row for one book, or ``None`` if there is none.
+
+    Only the tail of the file is read (the log grows without bound; a row is ~500 B, so
+    the default covers the last ~60 runs of a two-book deploy). Never raises: a missing
+    or unreadable log just means "no previous run known".
+
+    Args:
+        strategy: Book's strategy name as written in the row.
+        symbol: Book's symbol as written in the row.
+        tail_bytes: How much of the end of the file to scan.
+
+    Returns:
+        The parsed row, or ``None``.
+    """
+    try:
+        with heartbeat_path().open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - tail_bytes))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # the first line of the tail is usually cut mid-row
+        if isinstance(row, dict) and row.get("strategy") == strategy \
+                and row.get("symbol") == symbol:
+            return row
+    return None
+
+
 def snapshot(fields: dict[str, Any]) -> None:
     """Append one per-run heartbeat (desired book state) as a JSON line."""
     _append(heartbeat_path(), {"ts": datetime.now(timezone.utc).isoformat(), **fields})
