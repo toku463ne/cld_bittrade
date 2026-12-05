@@ -238,7 +238,9 @@ sudo systemctl stop btc-autotrader.timer
   where an alert sent from the box could never have gone out), the timer dead, a book
   failing, stale, or anomaly-halted, the kill switch on, and orders that keep being
   rejected (the 2026-11-14 to 11-27 `ERR-5014` unsigned-agreement close failed 314 hourly
-  runs while pings kept flowing; one transient reject costs a single ping, inside the grace). Setup on healthchecks.io
+  runs while pings kept flowing; one transient reject costs a single ping, inside the grace). It also covers a close
+  that is accepted but never takes effect: the same positionId in `live_only_ids` on two
+  consecutive heartbeat rows withholds the ping (under `--execute` only). Setup on healthchecks.io
   (free):
   1. Create a check with **Period 1 hour** and **Grace 3 hours**. The grace must exceed
      GMO's ~2h Saturday maintenance (00:00-02:00 UTC), or it pages you every week.

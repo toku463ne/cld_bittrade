@@ -36,7 +36,7 @@ from src.execution.gmo_client import (
 from src.execution.healthcheck import ping as healthcheck_ping
 from src.execution.live_bars import recent_bars
 from src.execution.live_executor import reconcile
-from src.execution.order_log import snapshot
+from src.execution.order_log import last_snapshot, snapshot
 from src.execution.risk import book_within_notional_cap, peak_exposure_jpy
 from src.logging_setup import configure_logging
 from src.simulator import MultiSimulator
@@ -224,6 +224,7 @@ def _heartbeat_fields(strategy_name: str, symbol: str, slots: int | None,
         "n_matched": None,     # desired positions paired to a real 建玉
         "n_unadopted": None,   # desired positions with NO 建玉 — phantoms; they hold a slot
         "n_live_only": None,   # 建玉 the strategy no longer wants — being closed
+        "live_only_ids": None,  # their positionIds — the same id twice running = stuck
         "n_failed": None,      # actions the exchange rejected this run (FAILED: in orders.jsonl)
         "anomaly": None,
         "halted": False,
@@ -232,6 +233,30 @@ def _heartbeat_fields(strategy_name: str, symbol: str, slots: int | None,
         "bar_age_min": None,  # minutes since the newest bar CLOSED
         "stale": False,       # True -> book skipped this run: no reconcile, no orders
     }
+
+
+def _stuck_live_only(prev: dict[str, Any] | None, sync: dict[str, Any]) -> list[int]:
+    """PositionIds that were unwanted last run and are STILL open and unwanted now.
+
+    A 建玉 the strategy has exited is market-closed in the same run that first sees it,
+    so it appears in ``live_only_ids`` exactly once. The same id in two consecutive
+    heartbeat rows means that close did not take effect — whether it was rejected
+    (also counted in ``n_failed``) or accepted and never filled. Comparing ids rather
+    than counts keeps back-to-back exits of *different* positions from looking stuck.
+
+    Args:
+        prev: The book's previous heartbeat row (``None`` if unknown).
+        sync: This run's live-side diagnostics from ``reconcile``.
+
+    Returns:
+        The stuck ids, sorted; empty when nothing is stuck or either side is unknown.
+    """
+    before = (prev or {}).get("live_only_ids") or []
+    now = sync.get("live_only_ids") or []
+    try:
+        return sorted({int(i) for i in before} & {int(i) for i in now})
+    except (TypeError, ValueError):
+        return []
 
 
 def _desired(strategy_name: str, symbol: str, slots: int | None) -> tuple[LiveBookState, bool]:
@@ -386,6 +411,8 @@ def main() -> None:
             book_slots = state.max_slots
             if book_slots <= exec_max_slots():
                 exec_here = want_exec
+                # Read BEFORE this run's row is appended in `finally`.
+                prev_row = last_snapshot(name, symbol)
                 client = gmo_trading_client_from_settings() if exec_here else gmo_account_client_from_settings()
                 reconcile(symbol, state, client, execute=exec_here,
                           allow_entries=entries_allowed, sync=sync)
@@ -400,6 +427,15 @@ def main() -> None:
                     # monitor's grace absorbs; a persistent one (ERR-5014, 2026-11)
                     # silences the pings and alerts.
                     problems.append(f"{name}: {sync['n_failed']} action(s) FAILED")
+                # Only under --execute: a dry-run closes nothing, so an unwanted 建玉
+                # legitimately persists there.
+                stuck = _stuck_live_only(prev_row, sync) if exec_here else []
+                if stuck:
+                    logger.critical(
+                        "{} [{}]: 建玉 {} unwanted for 2+ consecutive runs — the close "
+                        "is not taking effect. Check orders.jsonl / close by hand.",
+                        name, symbol, stuck)
+                    problems.append(f"{name}: pos {stuck} still open after a close")
             else:
                 if want_exec:
                     logger.warning("{} [{}]: {}-slot book > EXEC_MAX_SLOTS={} — MONITOR-ONLY here",

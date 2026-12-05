@@ -709,7 +709,7 @@ def reconcile(symbol: str, state: LiveBookState, client: GmoClient, *, execute: 
             Exits are never gated: stopping new risk must not strand existing risk.
         sync: Optional dict filled **in place** with the live-side counts as they are
             learned (``n_live_open``, ``n_live_orders``, ``n_matched``, ``n_unadopted``,
-            ``n_live_only``, ``n_failed``, ``anomaly``, ``halted``). Written incrementally rather
+            ``n_live_only``, ``live_only_ids``, ``n_failed``, ``anomaly``, ``halted``). Written incrementally rather
             than returned so that whatever was learned before an exception still
             reaches the caller's heartbeat — the moment you most want to see it.
 
@@ -806,7 +806,11 @@ def reconcile(symbol: str, state: LiveBookState, client: GmoClient, *, execute: 
 
     pairing = _match_positions(state.positions, positions)
     note(n_matched=len(pairing.matched), n_unadopted=len(pairing.desired_only),
-         n_live_only=len(pairing.live_only))
+         n_live_only=len(pairing.live_only),
+         # Identities, not just the count: the caller compares them with the previous
+         # run to tell "the same 建玉 survived a close" from "another one exited".
+         live_only_ids=sorted(pid for pid in map(_position_id, pairing.live_only)
+                              if pid is not None))
     close_orders = [o for o in orders if str(o.get("settleType", "")).upper() == "CLOSE"]
     open_orders = [o for o in orders if str(o.get("settleType", "")).upper() == "OPEN"]
     # Anything that is neither falls through both buckets: never cancelled, never counted
